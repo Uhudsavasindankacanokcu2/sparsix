@@ -1,0 +1,150 @@
+namespace sparsix.workloads
+
+pub struct WorkloadSpec {
+    pub id: str
+    pub title: str
+    pub domain: str
+    pub default_n: u64
+}
+
+pub fn all() -> Vec<WorkloadSpec> {
+    [
+        WorkloadSpec { id: "banded-fem", title: "Finite-Element Banded Stiffness Matrix", domain: "pde", default_n: 128 },
+        WorkloadSpec { id: "block-attn", title: "Block-Sparse 4x4 Transformer Attention", domain: "ml", default_n: 128 },
+        WorkloadSpec { id: "pruned-llm", title: "2:4 Structured Pruned LLM Weight Matrix", domain: "ml", default_n: 128 },
+        WorkloadSpec { id: "powerlaw-graph", title: "Power-Law Graph Adjacency Matrix", domain: "graph", default_n: 128 },
+        WorkloadSpec { id: "conv-toeplitz", title: "Sparse 1D/2D Toeplitz Convolution", domain: "signal", default_n: 128 },
+        WorkloadSpec { id: "jacobian-ode", title: "Stiff ODE Sparse Jacobian Operator", domain: "physics", default_n: 128 },
+    ]
+}
+
+pub fn find(id: str) -> Option<WorkloadSpec> {
+    let list: Vec<WorkloadSpec> = all()
+    for w in move list {
+        if w.id == id {
+            return .Some(move w)
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn splitmix64(mut state: u64) -> (u64, u64) {
+    let s: u64 = state + 0x9e3779b97f4a7c15
+    let z: u64 = s
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z = z ^ (z >> 31)
+    (s, z)
+}
+
+priv fn rand_nz(mut state: u64) -> (u64, f64) {
+    let (ns, bits) = splitmix64(mut state)
+    let u: f64 = (bits & 0x000fffffffffffff).to_f64() / 4503599627370496.0
+    let v: f64 = if (bits & 1u64) == 0u64 { 0.2 + u } else { -(0.2 + u) }
+    (ns, v)
+}
+
+pub fn make_vec(n: u64, seed: u64) -> Vec<f64> {
+    let st: u64 = seed ^ 0x243f6a8885a308d3
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let (ns, v) = rand_nz(mut st)
+        st = ns
+        out.push(v)
+    }
+    out
+}
+
+pub fn build_matrix(id: str, n: u64, seed: u64) -> sparsix.formats.DenseMat {
+    let st: u64 = seed ^ 0x517cc1b727220a95
+    let data: Vec<f64> = Vec.filled(n * n, 0.0)
+
+    if id == "banded-fem" {
+        for i in 0..n {
+            for j in 0..n {
+                let d: u64 = if i >= j { i - j } else { j - i }
+                if d <= 2 {
+                    let (ns, v) = rand_nz(mut st)
+                    st = ns
+                    data[i * n + j] = v
+                }
+            }
+        }
+    } else if id == "block-attn" {
+        let nb: u64 = n / 4
+        for bi in 0..nb {
+            for bj in 0..nb {
+                let d: u64 = if bi >= bj { bi - bj } else { bj - bi }
+                // Local window (d <= 1) + global first block (bj == 0)
+                if d <= 1 || bj == 0 {
+                    for di in 0..4 {
+                        for dj in 0..4 {
+                            let (ns, v) = rand_nz(mut st)
+                            st = ns
+                            data[((bi * 4) + di) * n + ((bj * 4) + dj)] = v
+                        }
+                    }
+                }
+            }
+        }
+    } else if id == "pruned-llm" {
+        // Exact 2:4 structured sparsity (2 non-zeros per every 4-element group)
+        let groups: u64 = (n * n) / 4
+        for g in 0..groups {
+            let (ns1, bits) = splitmix64(mut st)
+            st = ns1
+            let p0: u64 = bits % 4
+            let p1: u64 = (p0 + 1 + ((bits >> 8) % 3)) % 4
+            let (ns2, v0) = rand_nz(mut st)
+            let (ns3, v1) = rand_nz(mut ns2)
+            st = ns3
+            data[g * 4 + p0] = v0
+            data[g * 4 + p1] = v1
+        }
+    } else if id == "powerlaw-graph" {
+        for i in 0..n {
+            // Hubs at low indices + sparse random edges (~5% density)
+            for j in 0..n {
+                let (ns, bits) = splitmix64(mut st)
+                st = ns
+                if j < 2 || (bits % 25) == 0 {
+                    let (ns2, v) = rand_nz(mut st)
+                    st = ns2
+                    data[i * n + j] = v
+                }
+            }
+        }
+    } else if id == "conv-toeplitz" {
+        for i in 0..n {
+            for j in 0..n {
+                let d: u64 = if i >= j { i - j } else { j - i }
+                if d == 0 || d == 1 || d == 4 || d == 8 {
+                    let (ns, v) = rand_nz(mut st)
+                    st = ns
+                    data[i * n + j] = v
+                }
+            }
+        }
+    } else {
+        // jacobian-ode: diagonal + sparse coupling (~3% density)
+        for i in 0..n {
+            let (ns0, vd) = rand_nz(mut st)
+            st = ns0
+            data[i * n + i] = vd * 3.0
+            for j in 0..n {
+                if i != j {
+                    let (ns, bits) = splitmix64(mut st)
+                    st = ns
+                    if (bits % 32) == 0 {
+                        let (ns2, v) = rand_nz(mut st)
+                        st = ns2
+                        data[i * n + j] = v
+                    }
+                }
+            }
+        }
+    }
+
+    sparsix.formats.DenseMat { n: n, data: move data }
+}

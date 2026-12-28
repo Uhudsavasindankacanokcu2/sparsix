@@ -1,0 +1,133 @@
+namespace sparsix.autotune
+
+pub struct AnalyzeOutcome {
+    pub id: str
+    pub title: str
+    pub domain: str
+    pub n: u64
+    pub nnz: u64
+    pub sparsity_pct: f64
+    pub best_fmt: sparsix.formats.SparseFmt
+    pub dense_bytes: u64
+    pub best_bytes: u64
+    pub csr_bytes: u64
+    pub bsr_bytes: u64
+    pub semi24_bytes: u64
+    pub compression: f64
+    pub dense_ns: u64
+    pub best_ns: u64
+    pub speedup: f64
+    pub max_rel_err: f64
+    pub verified: bool
+}
+
+priv fn max_rel_err_vec(a: [f64], b: [f64]) -> f64 {
+    if a.len() != b.len() {
+        return 1.0
+    }
+    let max_e: f64 = 0.0
+    for i in 0..a.len() {
+        let diff: f64 = std.f64.abs(a[i] - b[i])
+        let denom: f64 = std.f64.max(1.0, std.f64.max(std.f64.abs(a[i]), std.f64.abs(b[i])))
+        let e: f64 = diff / denom
+        if e > max_e {
+            max_e = e
+        }
+    }
+    max_e
+}
+
+pub fn analyze(spec: sparsix.workloads.WorkloadSpec, n: u64, seed: u64, iters: u64) -> AnalyzeOutcome {
+    let dense: sparsix.formats.DenseMat = sparsix.workloads.build_matrix(spec.id, n, seed)
+    let x: Vec<f64> = sparsix.workloads.make_vec(n, seed + 99)
+    let nnz: u64 = dense.nnz()
+    let total: u64 = n * n
+    let sparsity_pct: f64 = ((total - nnz).to_f64() * 100.0) / total.to_f64()
+
+    let csr: sparsix.formats.CsrMat = sparsix.formats.CsrMat.from_dense(dense)
+    let bsr: sparsix.formats.Bsr4Mat = sparsix.formats.Bsr4Mat.from_dense(dense)
+    let s24: sparsix.formats.Semi24Mat = sparsix.formats.Semi24Mat.from_dense(dense)
+
+    let y_dense: Vec<f64> = Vec.with_capacity(n)
+    let y_csr: Vec<f64> = Vec.with_capacity(n)
+    let y_bsr: Vec<f64> = Vec.with_capacity(n)
+    let y_s24: Vec<f64> = Vec.with_capacity(n)
+
+    dense.spmv(x.view_of(), mut y_dense)
+    csr.spmv(x.view_of(), mut y_csr)
+    bsr.spmv(x.view_of(), mut y_bsr)
+    s24.spmv(x.view_of(), mut y_s24)
+
+    let err_csr: f64 = max_rel_err_vec(y_dense.view_of(), y_csr.view_of())
+    let err_bsr: f64 = max_rel_err_vec(y_dense.view_of(), y_bsr.view_of())
+    let err_s24: f64 = max_rel_err_vec(y_dense.view_of(), y_s24.view_of())
+
+    let d_bytes: u64 = dense.bytes()
+    let c_bytes: u64 = csr.bytes()
+    let b_bytes: u64 = bsr.bytes()
+    let s_bytes: u64 = s24.bytes()
+
+    let runs: u64 = if iters == 0 { 1 } else { iters }
+    let t0: u64 = std.perf.now_ns()
+    for _ in 0..runs {
+        dense.spmv(x.view_of(), mut y_dense)
+    }
+    let t1: u64 = std.perf.now_ns()
+    for _ in 0..runs {
+        csr.spmv(x.view_of(), mut y_csr)
+    }
+    let t2: u64 = std.perf.now_ns()
+    for _ in 0..runs {
+        bsr.spmv(x.view_of(), mut y_bsr)
+    }
+    let t3: u64 = std.perf.now_ns()
+    for _ in 0..runs {
+        s24.spmv(x.view_of(), mut y_s24)
+    }
+    let t4: u64 = std.perf.now_ns()
+
+    let dns: u64 = if t1 > t0 { t1 - t0 } else { 1 }
+    let cns: u64 = if t2 > t1 { t2 - t1 } else { 1 }
+    let bns: u64 = if t3 > t2 { t3 - t2 } else { 1 }
+    let sns: u64 = if t4 > t3 { t4 - t3 } else { 1 }
+
+    // Pick best lossless format (err < 1e-12) minimizing bytes first (tiebreak by fastest SpMV)
+    let best_fmt: sparsix.formats.SparseFmt = .Csr
+    let best_bytes: u64 = c_bytes
+    let best_ns: u64 = cns
+    let best_err: f64 = err_csr
+
+    if b_bytes < best_bytes || (b_bytes == best_bytes && bns < best_ns) {
+        best_fmt = .Bsr4
+        best_bytes = b_bytes
+        best_ns = bns
+        best_err = err_bsr
+    }
+    if err_s24 < 0.000000000001 && (s_bytes < best_bytes || (s_bytes == best_bytes && sns < best_ns)) {
+        best_fmt = .Semi24
+        best_bytes = s_bytes
+        best_ns = sns
+        best_err = err_s24
+    }
+
+    AnalyzeOutcome {
+        id: spec.id.clone(),
+        title: spec.title.clone(),
+        domain: spec.domain.clone(),
+        n: n,
+        nnz: nnz,
+        sparsity_pct: sparsity_pct,
+        best_fmt: best_fmt,
+        dense_bytes: d_bytes,
+        best_bytes: best_bytes,
+        csr_bytes: c_bytes,
+        bsr_bytes: b_bytes,
+        semi24_bytes: s_bytes,
+        compression: d_bytes.to_f64() / best_bytes.to_f64(),
+        dense_ns: dns,
+        best_ns: best_ns,
+        speedup: dns.to_f64() / best_ns.to_f64(),
+        max_rel_err: best_err,
+        verified: best_err < 0.000000000001,
+    }
+}

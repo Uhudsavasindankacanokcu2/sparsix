@@ -1,0 +1,5 @@
+/sparsix
+*.o
+*.profraw
+*.profdata
+.DS_Store

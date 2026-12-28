@@ -1,0 +1,243 @@
+namespace sparsix.formats
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SparseFmt {
+    Dense
+    Csr
+    Bsr4
+    Semi24
+}
+
+pub fn SparseFmt.name(f: SparseFmt) -> str {
+    match f {
+        .Dense => "dense"
+        .Csr => "csr"
+        .Bsr4 => "bsr-4x4"
+        .Semi24 => "semi-2:4"
+    }
+}
+
+pub struct DenseMat {
+    pub n: u64
+    pub data: Vec<f64>
+}
+
+pub struct CsrMat {
+    pub n: u64
+    pub row_ptr: Vec<u64>
+    pub col_idx: Vec<u64>
+    pub vals: Vec<f64>
+}
+
+pub struct Bsr4Mat {
+    pub n: u64
+    pub nb: u64
+    pub row_ptr: Vec<u64>
+    pub col_idx: Vec<u64>
+    pub blocks: Vec<f64>
+}
+
+// 2:4 Structured N:M Sparsity (Ampere/Hopper Tensor Core format):
+// For each 4-element group, store 2 largest-magnitude values + 2 2-bit local indices packed in 1 byte.
+pub struct Semi24Mat {
+    pub n: u64
+    pub vals: Vec<f64>
+    pub meta: Vec<u8>
+}
+
+pub fn DenseMat.nnz(m: DenseMat) -> u64 {
+    let c: u64 = 0
+    for v in m.data {
+        if v != 0.0 {
+            c += 1
+        }
+    }
+    c
+}
+
+pub fn DenseMat.bytes(m: DenseMat) -> u64 {
+    m.n * m.n * 8
+}
+
+pub fn DenseMat.spmv(m: DenseMat, x: [f64], mut y: Vec<f64>) {
+    y.clear()
+    let n: u64 = m.n
+    for i in 0..n {
+        let base: u64 = i * n
+        let acc: f64 = 0.0
+        for j in 0..n {
+            acc += m.data[base + j] * x[j]
+        }
+        y.push(acc)
+    }
+}
+
+pub fn CsrMat.from_dense(m: DenseMat) -> CsrMat {
+    let n: u64 = m.n
+    let row_ptr: Vec<u64> = Vec.with_capacity(n + 1)
+    let col_idx: Vec<u64> = []
+    let vals: Vec<f64> = []
+    row_ptr.push(0)
+    for i in 0..n {
+        let base: u64 = i * n
+        for j in 0..n {
+            let v: f64 = m.data[base + j]
+            if v != 0.0 {
+                col_idx.push(j)
+                vals.push(v)
+            }
+        }
+        row_ptr.push(vals.len())
+    }
+    CsrMat { n: n, row_ptr: move row_ptr, col_idx: move col_idx, vals: move vals }
+}
+
+pub fn CsrMat.bytes(c: CsrMat) -> u64 {
+    (c.row_ptr.len() * 4) + (c.col_idx.len() * 4) + (c.vals.len() * 8)
+}
+
+// Zero-allocation CSR row dot product.
+pub fn csr_row_dot(c: CsrMat, row: u64, x: [f64]) -> f64 {
+    let start: u64 = c.row_ptr[row]
+    let end: u64 = c.row_ptr[row + 1]
+    let acc: f64 = 0.0
+    for idx in start..end {
+        acc += c.vals[idx] * x[c.col_idx[idx]]
+    }
+    acc
+}
+
+pub fn CsrMat.spmv(c: CsrMat, x: [f64], mut y: Vec<f64>) {
+    y.clear()
+    for i in 0..c.n {
+        y.push(csr_row_dot(c, i, x))
+    }
+}
+
+pub fn Bsr4Mat.from_dense(m: DenseMat) -> Bsr4Mat {
+    let n: u64 = m.n
+    let nb: u64 = n / 4
+    let row_ptr: Vec<u64> = Vec.with_capacity(nb + 1)
+    let col_idx: Vec<u64> = []
+    let blocks: Vec<f64> = []
+    row_ptr.push(0)
+    for bi in 0..nb {
+        for bj in 0..nb {
+            let has_nz: bool = false
+            for di in 0..4 {
+                let row: u64 = (bi * 4) + di
+                for dj in 0..4 {
+                    let col: u64 = (bj * 4) + dj
+                    if m.data[row * n + col] != 0.0 {
+                        has_nz = true
+                    }
+                }
+            }
+            if has_nz {
+                col_idx.push(bj)
+                for di in 0..4 {
+                    let row: u64 = (bi * 4) + di
+                    for dj in 0..4 {
+                        let col: u64 = (bj * 4) + dj
+                        blocks.push(m.data[row * n + col])
+                    }
+                }
+            }
+        }
+        row_ptr.push(col_idx.len())
+    }
+    Bsr4Mat { n: n, nb: nb, row_ptr: move row_ptr, col_idx: move col_idx, blocks: move blocks }
+}
+
+pub fn Bsr4Mat.bytes(b: Bsr4Mat) -> u64 {
+    (b.row_ptr.len() * 4) + (b.col_idx.len() * 4) + (b.blocks.len() * 8)
+}
+
+pub fn Bsr4Mat.spmv(b: Bsr4Mat, x: [f64], mut y: Vec<f64>) {
+    y.clear()
+    for _ in 0..b.n {
+        y.push(0.0)
+    }
+    for bi in 0..b.nb {
+        let start: u64 = b.row_ptr[bi]
+        let end: u64 = b.row_ptr[bi + 1]
+        let r0: u64 = bi * 4
+        for blk in start..end {
+            let c0: u64 = b.col_idx[blk] * 4
+            let boff: u64 = blk * 16
+            for di in 0..4 {
+                let acc: f64 = 0.0
+                let roff: u64 = boff + (di * 4)
+                acc += b.blocks[roff] * x[c0]
+                acc += b.blocks[roff + 1] * x[c0 + 1]
+                acc += b.blocks[roff + 2] * x[c0 + 2]
+                acc += b.blocks[roff + 3] * x[c0 + 3]
+                y[r0 + di] += acc
+            }
+        }
+    }
+}
+
+pub fn Semi24Mat.from_dense(m: DenseMat) -> Semi24Mat {
+    let n: u64 = m.n
+    let groups: u64 = (n * n) / 4
+    let vals: Vec<f64> = Vec.with_capacity(groups * 2)
+    let meta: Vec<u8> = Vec.with_capacity(groups)
+    for g in 0..groups {
+        let base: u64 = g * 4
+        let v0: f64 = m.data[base]
+        let v1: f64 = m.data[base + 1]
+        let v2: f64 = m.data[base + 2]
+        let v3: f64 = m.data[base + 3]
+        let a0: f64 = std.f64.abs(v0)
+        let a1: f64 = std.f64.abs(v1)
+        let a2: f64 = std.f64.abs(v2)
+        let a3: f64 = std.f64.abs(v3)
+        // Pick top-2 magnitude indices in 0..4
+        let mags: Vec<f64> = [a0, a1, a2, a3]
+        let raws: Vec<f64> = [v0, v1, v2, v3]
+        let first: u64 = 0
+        for i in 1..4 {
+            if mags[i] > mags[first] {
+                first = i
+            }
+        }
+        let second: u64 = if first == 0 { 1 } else { 0 }
+        for i in 0..4 {
+            if i != first && mags[i] > mags[second] {
+                second = i
+            }
+        }
+        let lo: u64 = if first < second { first } else { second }
+        let hi: u64 = if first < second { second } else { first }
+        vals.push(raws[lo])
+        vals.push(raws[hi])
+        meta.push(((lo << 2) | hi).to_u8())
+    }
+    Semi24Mat { n: n, vals: move vals, meta: move meta }
+}
+
+pub fn Semi24Mat.bytes(s: Semi24Mat) -> u64 {
+    (s.vals.len() * 8) + s.meta.len()
+}
+
+pub fn Semi24Mat.spmv(s: Semi24Mat, x: [f64], mut y: Vec<f64>) {
+    y.clear()
+    let n: u64 = s.n
+    let groups_per_row: u64 = n / 4
+    for i in 0..n {
+        let gbase: u64 = i * groups_per_row
+        let acc: f64 = 0.0
+        for g in 0..groups_per_row {
+            let gid: u64 = gbase + g
+            let col_base: u64 = g * 4
+            let m: u64 = s.meta[gid].to_u64()
+            let i0: u64 = (m >> 2) & 3u64
+            let i1: u64 = m & 3u64
+            let voff: u64 = gid * 2
+            acc += s.vals[voff] * x[col_base + i0]
+            acc += s.vals[voff + 1] * x[col_base + i1]
+        }
+        y.push(acc)
+    }
+}

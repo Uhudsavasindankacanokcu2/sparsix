@@ -1,0 +1,124 @@
+namespace sparsix
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_csr_dot_loop(c: sparsix.formats.CsrMat, x: [f64]) -> f64 {
+    let acc: f64 = 0.0
+    for i in 0..c.n {
+        acc += sparsix.formats.csr_row_dot(c, i, x)
+    }
+    acc
+}
+
+test "csr bsr and 2:4 spmv exactness" {
+    let m: sparsix.formats.DenseMat = sparsix.workloads.build_matrix("pruned-llm", 32, 42)
+    let x: Vec<f64> = sparsix.workloads.make_vec(32, 7)
+    let yd: Vec<f64> = []
+    let yc: Vec<f64> = []
+    let yb: Vec<f64> = []
+    let ys: Vec<f64> = []
+    m.spmv(x.view_of(), mut yd)
+    let csr: sparsix.formats.CsrMat = sparsix.formats.CsrMat.from_dense(m)
+    let bsr: sparsix.formats.Bsr4Mat = sparsix.formats.Bsr4Mat.from_dense(m)
+    let s24: sparsix.formats.Semi24Mat = sparsix.formats.Semi24Mat.from_dense(m)
+    csr.spmv(x.view_of(), mut yc)
+    bsr.spmv(x.view_of(), mut yb)
+    s24.spmv(x.view_of(), mut ys)
+    for i in 0..32 {
+        assert std.f64.abs(yd[i] - yc[i]) < 0.000000000001
+        assert std.f64.abs(yd[i] - yb[i]) < 0.000000000001
+        assert std.f64.abs(yd[i] - ys[i]) < 0.000000000001
+    }
+}
+
+test "csr row dot zero alloc budget" {
+    let m: sparsix.formats.DenseMat = sparsix.workloads.build_matrix("banded-fem", 32, 42)
+    let csr: sparsix.formats.CsrMat = sparsix.formats.CsrMat.from_dense(m)
+    let x: Vec<f64> = sparsix.workloads.make_vec(32, 11)
+    let s: f64 = zero_alloc_csr_dot_loop(csr, x.view_of())
+    assert std.f64.is_finite(s)
+}
+
+test "all 6 workloads verify lossless and compress storage" {
+    let list: Vec<sparsix.workloads.WorkloadSpec> = sparsix.workloads.all()
+    assert list.len() == 6
+    for w in move list {
+        let o: sparsix.autotune.AnalyzeOutcome = sparsix.autotune.analyze(w, 64, 42, 4)
+        assert o.verified
+        assert o.max_rel_err < 0.000000000001
+        assert o.compression > 1.5
+    }
+}
+
+test "multi target codegen and json" {
+    let .Some(w) = sparsix.workloads.find("banded-fem") else {
+        assert false
+        return
+    }
+    let o: sparsix.autotune.AnalyzeOutcome = sparsix.autotune.analyze(w, 64, 42, 4)
+    assert sparsix.emit.emit_blood(o).contains("SPARSE_FORMAT")
+    assert sparsix.emit.emit_rust(o).contains("SPARSE_BYTES")
+    assert sparsix.emit.emit_c(o).contains("#define SPARSIX_NNZ")
+    assert sparsix.emit.emit_wgsl(o).contains("MATRIX_N")
+    assert sparsix.emit.emit_json(o).contains("banded-fem")
+}
+
+test "svg sparsity scorecard with memfs" {
+    provide { std.sys.MemFs } {
+        let .Some(w) = sparsix.workloads.find("block-attn") else {
+            assert false
+            return
+        }
+        let o: sparsix.autotune.AnalyzeOutcome = sparsix.autotune.analyze(w, 64, 42, 4)
+        let svg: str = sparsix.emit.emit_svg(o)
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.write_text("/tmp/sparsix-memfs.svg", svg)?
+        let read_back: str = std.sys.Fs.read_text("/tmp/sparsix-memfs.svg")?
+        assert read_back.contains("<svg")
+        assert read_back.contains("LOSSLESS VERIFIED")
+    }
+}
+
+test "seeded property lossless sparsity" (seed: u64, mut t: std.Tape) {
+    let list: Vec<sparsix.workloads.WorkloadSpec> = sparsix.workloads.all()
+    let idx: u64 = t.pick(list.len())
+    let o: sparsix.autotune.AnalyzeOutcome = sparsix.autotune.analyze(list[idx], 32, seed + 1, 2)
+    assert o.verified
+}
+
+pub fn bench_spmv_csr_banded(mut b: std.perf.Bencher) -> u64 {
+    let m: sparsix.formats.DenseMat = sparsix.workloads.build_matrix("banded-fem", 128, 42)
+    let csr: sparsix.formats.CsrMat = sparsix.formats.CsrMat.from_dense(m)
+    let x: Vec<f64> = sparsix.workloads.make_vec(128, 9)
+    let y: Vec<f64> = Vec.with_capacity(128)
+    let acc: u64 = 0u64
+    while b.step() {
+        csr.spmv(x.view_of(), mut y)
+        acc = acc ^ std.f64.to_bits(y[0])
+    }
+    acc
+}
+
+pub fn bench_spmv_dense_banded(mut b: std.perf.Bencher) -> u64 {
+    let m: sparsix.formats.DenseMat = sparsix.workloads.build_matrix("banded-fem", 128, 42)
+    let x: Vec<f64> = sparsix.workloads.make_vec(128, 9)
+    let y: Vec<f64> = Vec.with_capacity(128)
+    let acc: u64 = 0u64
+    while b.step() {
+        m.spmv(x.view_of(), mut y)
+        acc = acc ^ std.f64.to_bits(y[0])
+    }
+    acc
+}
+
+pub fn bench_spmv_bsr4_attn(mut b: std.perf.Bencher) -> u64 {
+    let m: sparsix.formats.DenseMat = sparsix.workloads.build_matrix("block-attn", 128, 42)
+    let bsr: sparsix.formats.Bsr4Mat = sparsix.formats.Bsr4Mat.from_dense(m)
+    let x: Vec<f64> = sparsix.workloads.make_vec(128, 9)
+    let y: Vec<f64> = Vec.with_capacity(128)
+    let acc: u64 = 0u64
+    while b.step() {
+        bsr.spmv(x.view_of(), mut y)
+        acc = acc ^ std.f64.to_bits(y[0])
+    }
+    acc
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "sparsix"
+    version: "1.0.0"
+    entry: "sparsix.main"
+}
